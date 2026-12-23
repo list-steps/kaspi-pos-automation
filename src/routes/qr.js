@@ -65,6 +65,7 @@ router.post('/create', async (req, res) => {
           expireDate: d.ExpireDate,
           receiptUrl: d.ReceiptUrl,
           amount: d.Amount,
+          requestedAmount: Number(amount),
           pollingIntervals: {
             scanWaitTimeout: Number(opts.qrCodeScanWaitTimeout) || 180,
             scanPollingInterval: Number(opts.qrCodeScanEventPollingInterval) || 3,
