@@ -8,6 +8,7 @@ import { signedQrPayHeaders } from './helpers.js';
 import { decryptSecret } from './crypto.js';
 import { getWebhooksByEvent } from './webhookStore.js';
 import { logger } from './logger.js';
+import { sameDelivery, requireSuccessfulDelivery, nextDeliveryFailure, dueDeliveries } from './webhookDelivery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TRACKED_FILE = path.join(__dirname, '..', 'tracked-payments.json');
@@ -50,9 +51,12 @@ let pendingRetries = [];
 
 const saveRetries = () => {
   try {
-    fs.writeFileSync(RETRY_FILE, JSON.stringify(pendingRetries, null, 2));
+    const temporaryFile = `${RETRY_FILE}.tmp`;
+    fs.writeFileSync(temporaryFile, JSON.stringify(pendingRetries, null, 2), { mode: 0o600 });
+    fs.renameSync(temporaryFile, RETRY_FILE);
   } catch (err) {
     logger.error('WEBHOOK', 'Failed to save retries', err.message);
+    throw err;
   }
 };
 
@@ -176,7 +180,8 @@ const fetchWithTimeout = async (url, options, timeoutMs = 10000) => {
   }
 };
 
-const sendWebhook = async (hook, payload, attempt = 1) => {
+const sendWebhook = async (delivery) => {
+  const { hook, payload } = delivery;
   const body = JSON.stringify(payload);
   const signature =
     'sha256=' +
@@ -195,53 +200,39 @@ const sendWebhook = async (hook, payload, attempt = 1) => {
       body,
     });
     logger.info('WEBHOOK', `→ ${hook.url} | ${resp.status} ${resp.statusText}`);
-    // Remove from pending retries on success
-    pendingRetries = pendingRetries.filter(
-      (r) =>
-        !(r.hook.url === hook.url && r.payload.paymentId === payload.paymentId && r.payload.event === payload.event),
-    );
-    saveRetries();
+    requireSuccessfulDelivery(resp);
   } catch (err) {
-    logger.error('WEBHOOK', `→ ${hook.url} | attempt ${attempt} FAILED: ${err.message}`);
-    if (attempt < 3) {
-      // Save retry to disk so it survives restarts
-      pendingRetries.push({
-        hook,
-        payload,
-        attempt: attempt + 1,
-        executeAfter: Date.now() + (attempt === 1 ? 5000 : 30000),
-      });
-      saveRetries();
-    } else {
-      logger.error('WEBHOOK', `→ ${hook.url} | FAILED after 3 retries`);
-      // Remove from pending retries
-      pendingRetries = pendingRetries.filter(
-        (r) =>
-          !(r.hook.url === hook.url && r.payload.paymentId === payload.paymentId && r.payload.event === payload.event),
-      );
-      saveRetries();
+    logger.error('WEBHOOK', `→ ${hook.url} | attempt ${delivery.attempt} FAILED: ${err.message}`);
+    const next = nextDeliveryFailure(delivery);
+    pendingRetries = pendingRetries.map((r) => sameDelivery(r, delivery) ? next : r);
+    if (next.deadLetter) {
+      logger.error('WEBHOOK', `→ ${hook.url} | DEAD LETTER paymentId=${payload.paymentId} event=${payload.event}`);
     }
+    saveRetries();
+    return;
   }
+
+  // Acknowledge only 2xx. A crash before persistence can retry safely.
+  pendingRetries = pendingRetries.filter((r) => !sameDelivery(r, delivery));
+  saveRetries();
 };
 
 const sendWebhooks = (event, payload) => {
   const hooks = getWebhooksByEvent(event);
   for (const hook of hooks) {
-    sendWebhook(hook, payload);
+    const delivery = { hook, payload, attempt: 1, executeAfter: Date.now() };
+    if (!pendingRetries.some((r) => sameDelivery(r, delivery))) pendingRetries.push(delivery);
   }
+  // Persist before removing the corresponding tracked payment.
+  saveRetries();
 };
 
 // ─── Process pending retries ───
 
 const processRetries = async () => {
-  const now = Date.now();
-  const due = pendingRetries.filter((r) => r.executeAfter <= now);
-  // Remove due items from list before executing (they'll be re-added on failure)
-  pendingRetries = pendingRetries.filter((r) => r.executeAfter > now);
-  saveRetries();
-
-  for (const r of due) {
-    await sendWebhook(r.hook, r.payload, r.attempt);
+  const due = dueDeliveries(pendingRetries);
+  for (const delivery of due) {
+    await sendWebhook(delivery);
   }
 };
 
@@ -337,14 +328,14 @@ const pollOnce = async () => {
     if (newStatus === entry.status) continue;
 
     logger.info('POLLING', `Payment ${id}: ${entry.status} → ${newStatus}`);
-    entry.status = newStatus;
-    changed = true;
-
     const event = resolveEvent(entry.type, newStatus);
     if (event) {
       sendWebhooks(event, buildPayload(event, entry, result.Data));
       trackedPayments.delete(id);
+    } else {
+      entry.status = newStatus;
     }
+    changed = true;
   }
 
   if (changed) {
