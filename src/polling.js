@@ -8,7 +8,7 @@ import { signedQrPayHeaders } from './helpers.js';
 import { decryptSecret } from './crypto.js';
 import { getWebhooksByEvent } from './webhookStore.js';
 import { logger } from './logger.js';
-import { sameDelivery, requireSuccessfulDelivery, nextDeliveryFailure, dueDeliveries } from './webhookDelivery.js';
+import { sameDelivery, requireSuccessfulDelivery, nextDeliveryFailure, dueDeliveries, resolveWebhookAmount } from './webhookDelivery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TRACKED_FILE = path.join(__dirname, '..', 'tracked-payments.json');
@@ -349,7 +349,7 @@ const buildPayload = (event, entry, data) => ({
   type: entry.type,
   status: data.Status || entry.status,
   statusDesc: data.StatusDesc || '',
-  amount: entry.meta.amount || data.Amount || null,
+  ...resolveWebhookAmount(entry, data),
   qrToken: entry.meta.qrToken || null,
   receiptUrl: entry.meta.receiptUrl || data.ReceiptUrl || null,
   orderNumber: entry.meta.orderNumber || data.OrderNumber || null,

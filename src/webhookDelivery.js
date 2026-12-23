@@ -14,3 +14,15 @@ export const nextDeliveryFailure = (delivery, now = Date.now()) => {
 
 export const dueDeliveries = (deliveries, now = Date.now()) =>
   deliveries.filter((delivery) => !delivery.deadLetter && delivery.executeAfter <= now);
+
+// The final bank status amount wins. A fixed QR generated with an accepted
+// PaymentAmount may omit its amount in both responses; preserve that binding.
+export const resolveWebhookAmount = (entry, data) => {
+  if (data.Amount !== null && data.Amount !== undefined) return { amount: data.Amount, amountSource: 'status' };
+  if (entry.meta.amount !== null && entry.meta.amount !== undefined) return { amount: entry.meta.amount, amountSource: 'creation_response' };
+  const fixed = entry.meta.requestedAmount;
+  if (entry.type === 'qr' && Number.isSafeInteger(fixed) && fixed > 0) {
+    return { amount: fixed, amountSource: 'fixed_qr_creation' };
+  }
+  return { amount: null, amountSource: 'unavailable' };
+};
